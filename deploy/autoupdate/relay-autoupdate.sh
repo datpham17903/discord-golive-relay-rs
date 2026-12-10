@@ -8,6 +8,7 @@ REPO=datpham17903/discord-golive-relay-rs
 TARGET=x86_64-unknown-linux-musl
 RELAY_BIN=${RELAY_BIN:-/opt/discord-relay-rs/relayctl}
 DASH_BIN=${DASH_BIN:-/opt/relay-dashboard/relayctl}
+RELAY_CONFIG=${RELAY_CONFIG:-/opt/discord-relay-rs/config.yaml}
 DASH_UNIT=relay-dashboard
 
 version_of() { "$1" --version 2>/dev/null | awk '$1 == "relayctl" {print $2; exit}'; }
@@ -36,7 +37,14 @@ sha256sum -c "$pkg.tar.gz.sha256"
 tar xzf "$pkg.tar.gz"
 [ "$(version_of "$tmp/$pkg/relayctl")" = "$want" ] || { echo "autoupdate: version mismatch" >&2; exit 1; }
 
+if [ -e "$RELAY_CONFIG" ]; then
+    "$tmp/$pkg/relayctl" validate --config "$RELAY_CONFIG" >/dev/null ||
+        { echo "autoupdate: $tag rejects $RELAY_CONFIG; keeping the installed binaries" >&2; exit 1; }
+fi
+
 for bin in $need; do
+    # keep the previous binary next to the new one for a manual rollback
+    cp -p "$bin" "$bin.prev"
     install -m 0755 "$pkg/relayctl" "$bin"
     echo "autoupdate: installed $tag to $bin"
 done

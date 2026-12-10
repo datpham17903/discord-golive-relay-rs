@@ -365,7 +365,7 @@ async fn heartbeats_follow_the_interval_and_track_ack_and_sequence() {
             c.uri, "/?v=9&encoding=json",
             "no compress param when transport compression is off"
         );
-        c.hello(100).await;
+        c.hello(1000).await;
         let identify = c.recv().await;
         assert_eq!(identify["op"], 2);
         assert_eq!(
@@ -392,7 +392,7 @@ async fn heartbeats_follow_the_interval_and_track_ack_and_sequence() {
     for pair in beats[1..].windows(2) {
         let gap = pair[1].0 - pair[0].0;
         assert!(
-            gap >= Duration::from_millis(80) && gap <= Duration::from_millis(250),
+            gap >= Duration::from_millis(900) && gap <= Duration::from_millis(1250),
             "interval gap {gap:?} in {beats:?}"
         );
     }

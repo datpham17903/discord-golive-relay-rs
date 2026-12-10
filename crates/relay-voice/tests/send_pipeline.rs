@@ -425,6 +425,49 @@ fn test_nack_resends_pid_and_blp_bits_and_skips_unknown_packets() {
 }
 
 #[test]
+fn test_nack_retransmits_are_capped_and_not_repeated_within_the_resend_interval() {
+    let pipeline = pipeline_for(VoiceCodec::VP8, true);
+    let crypto = crypto();
+    let sink = CollectSink::default();
+    let frame = [
+        0x10, 0x02, 0x00, 0x9D, 0x01, 0x2A, 0x10, 0x00, 0x10, 0x00, 1, 2, 3,
+    ];
+    let first = send(&pipeline, &crypto, &sink, &frame)
+        .last_sequence
+        .unwrap();
+    for _ in 0..599 {
+        send(&pipeline, &crypto, &sink, &frame);
+    }
+    sink.take();
+
+    // 100 chunks of PID + full BLP = 1700 requested sequences
+    let mut payload = SSRC.to_be_bytes().to_vec();
+    for i in 0..100u16 {
+        payload.extend_from_slice(&first.wrapping_add(i * 17).to_be_bytes());
+        payload.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    }
+    let summary = pipeline
+        .send_video_rtx_for_nack(&crypto, &sink, &payload, "screen", 0, 0.0)
+        .unwrap();
+    assert_eq!(summary.resent, 256);
+
+    // an immediate repeat of the same NACK only gets the sequences not yet resent
+    let again = pipeline
+        .send_video_rtx_for_nack(&crypto, &sink, &payload, "screen", 0, 0.0)
+        .unwrap();
+    assert_eq!(again.resent, 256);
+    let repeat = {
+        let mut one = SSRC.to_be_bytes().to_vec();
+        one.extend_from_slice(&first.to_be_bytes());
+        one.extend_from_slice(&0u16.to_be_bytes());
+        pipeline
+            .send_video_rtx_for_nack(&crypto, &sink, &one, "screen", 0, 0.0)
+            .unwrap()
+    };
+    assert_eq!(repeat.resent, 0);
+}
+
+#[test]
 fn test_burst_pacing_spreads_packets_over_time() {
     let pipeline = pipeline_for(VoiceCodec::VP8, false);
     let crypto = crypto();

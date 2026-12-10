@@ -1286,6 +1286,13 @@ impl Receiver {
             self.retry_pending(st, ssrc, now);
             return;
         }
+        if usize::from(delta - 1) > VIDEO_NACK_MAX_OUTSTANDING {
+            // Same outcome as the overflow path below, without building the huge list first.
+            st.pending_nacks.remove(&ssrc);
+            self.stat(st, "video_nack_overflows", 1);
+            let _ = self.send_pli(ssrc);
+            return;
+        }
         let missing: Vec<u16> = (1..delta)
             .map(|offset| previous.wrapping_add(offset))
             .collect();
@@ -1300,18 +1307,13 @@ impl Receiver {
     /// `_add_pending_video_nacks`: the sequences newly pending; on overflow the list is dropped and
     /// a keyframe requested instead.
     fn add_pending_nacks(&self, st: &mut RxState, ssrc: u32, sequences: &[u16]) -> Vec<u16> {
-        let mut unique: Vec<u16> = Vec::with_capacity(sequences.len());
-        for &s in sequences {
-            if !unique.contains(&s) {
-                unique.push(s);
-            }
-        }
-        if unique.is_empty() {
+        if sequences.is_empty() {
             return Vec::new();
         }
         let pending = st.pending_nacks.entry(ssrc).or_default();
-        let added: Vec<u16> = unique
-            .into_iter()
+        let added: Vec<u16> = sequences
+            .iter()
+            .copied()
             .filter(|s| !pending.contains_key(s))
             .collect();
         if added.is_empty() {

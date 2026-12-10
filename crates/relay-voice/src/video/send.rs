@@ -26,6 +26,10 @@ use super::{
 };
 
 const RTX_CACHE_MAX_PACKETS: usize = 16_384;
+/// Retransmits sent for one NACK; a viewer NACK can name thousands of sequences.
+const RTX_MAX_PER_NACK: usize = 256;
+/// A sequence resent this recently is not resent again.
+const RTX_MIN_RESEND_INTERVAL: Duration = Duration::from_millis(50);
 
 enum PipelinePacketizer {
     AV1(AV1Packetizer),
@@ -91,6 +95,7 @@ struct SentVideoPacket {
     marker: bool,
     sequence: u16,
     timestamp: u32,
+    last_resent: Option<Instant>,
 }
 
 struct PipelineStream {
@@ -161,6 +166,7 @@ impl PipelineStream {
                 marker,
                 sequence,
                 timestamp,
+                last_resent: None,
             },
         );
         self.rtx_order.push_back(sequence);
@@ -711,30 +717,37 @@ impl VideoSendPipelineState {
         let mut resent = 0usize;
         let mut rtx_ssrc = 0u32;
         let mut last_rtx_sequence = 0u16;
-        for chunk in payload[4..].as_chunks::<4>().0 {
+        let now = Instant::now();
+        'chunks: for chunk in payload[4..].as_chunks::<4>().0 {
             let pid = u16::from_be_bytes([chunk[0], chunk[1]]);
             let blp = u16::from_be_bytes([chunk[2], chunk[3]]);
-            let prepared =
-                self.prepare_video_rtx_packet_inner(media_ssrc, pid, media_stream_type)?;
-            if let Some(packet) = prepared.packet {
-                resent += 1;
-                rtx_ssrc = prepared.rtx_ssrc;
-                last_rtx_sequence = prepared.rtx_sequence;
-                prepared_packets.push(packet);
-            }
-            for bit in 0..16 {
-                if blp & (1 << bit) != 0 {
-                    let prepared = self.prepare_video_rtx_packet_inner(
-                        media_ssrc,
-                        pid.wrapping_add(bit + 1),
-                        media_stream_type,
-                    )?;
-                    if let Some(packet) = prepared.packet {
-                        resent += 1;
-                        rtx_ssrc = prepared.rtx_ssrc;
-                        last_rtx_sequence = prepared.rtx_sequence;
-                        prepared_packets.push(packet);
+            for bit in 0..17u16 {
+                if bit > 0 && blp & (1 << (bit - 1)) == 0 {
+                    continue;
+                }
+                if resent >= RTX_MAX_PER_NACK {
+                    break 'chunks;
+                }
+                let sequence = pid.wrapping_add(bit);
+                if let Some(cached) = self
+                    .streams
+                    .get_mut(&media_ssrc)
+                    .and_then(|stream| stream.rtx_cache.get_mut(&sequence))
+                {
+                    if cached.last_resent.is_some_and(|at| {
+                        now.saturating_duration_since(at) < RTX_MIN_RESEND_INTERVAL
+                    }) {
+                        continue;
                     }
+                    cached.last_resent = Some(now);
+                }
+                let prepared =
+                    self.prepare_video_rtx_packet_inner(media_ssrc, sequence, media_stream_type)?;
+                if let Some(packet) = prepared.packet {
+                    resent += 1;
+                    rtx_ssrc = prepared.rtx_ssrc;
+                    last_rtx_sequence = prepared.rtx_sequence;
+                    prepared_packets.push(packet);
                 }
             }
         }

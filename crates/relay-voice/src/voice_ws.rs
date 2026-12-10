@@ -19,7 +19,7 @@
 //!   instead of tearing the socket down.
 //! - A resume does not send op 4 again nor wait for a new SESSION_DESCRIPTION (the voice server
 //!   answers RESUME with RESUMED only); it keeps the UDP socket and the transport keys. It is tried up
-//!   to [`RESUME_ATTEMPTS`] times within `connect_timeout`, pausing `1 + 2i` seconds between failed
+//!   to [`RESUME_ATTEMPTS`] times within `resume_timeout`, pausing `1 + 2i` seconds between failed
 //!   attempts like `_inner_connect`.
 
 use std::collections::VecDeque;
@@ -323,7 +323,10 @@ pub struct VoiceWsConfig {
     pub max_dave_protocol_version: u16,
     /// `_max_heartbeat_timeout`: silence for this long closes the socket.
     pub heartbeat_timeout: Duration,
+    /// Budget of the initial connect; callers may pass what is left of a handshake deadline.
     pub connect_timeout: Duration,
+    /// Budget of each resume of a live connection, independent of how long the handshake took.
+    pub resume_timeout: Duration,
     /// Send RESUME (op 7) instead of IDENTIFY.
     pub resume: bool,
     /// `seq_ack` carried over from the previous socket (`-1` on a fresh connection).
@@ -363,6 +366,7 @@ impl VoiceWsConfig {
             max_dave_protocol_version: Dave::max_protocol_version(),
             heartbeat_timeout: Duration::from_secs(60),
             connect_timeout: Duration::from_secs(30),
+            resume_timeout: Duration::from_secs(30),
             resume: false,
             seq_ack: -1,
             resume_on_drop: false,
@@ -750,12 +754,15 @@ async fn open(
         .header("User-Agent", &config.user_agent)
         .max_message_size(MAX_MESSAGE_SIZE)
         .send();
-    let mut ws = tokio::time::timeout(config.connect_timeout, async {
-        request.await?.into_websocket().await
-    })
-    .await
-    .map_err(|_| VoiceWsError::Connect("timed out".into()))?
-    .map_err(|e| VoiceWsError::Connect(e.to_string()))?;
+    let budget = if resume {
+        config.resume_timeout
+    } else {
+        config.connect_timeout
+    };
+    let mut ws = tokio::time::timeout(budget, async { request.await?.into_websocket().await })
+        .await
+        .map_err(|_| VoiceWsError::Connect("timed out".into()))?
+        .map_err(|e| VoiceWsError::Connect(e.to_string()))?;
 
     let first = if resume {
         resume_payload(config, seq_ack)
@@ -858,11 +865,11 @@ impl Task {
 
     /// `_poll_voice_ws` on 4015 / no code: a new socket that sends RESUME. Gives up (with the exit
     /// that ended the last socket) after [`RESUME_ATTEMPTS`] attempts without a RESUMED or once
-    /// `connect_timeout` has passed; a close by the owner meanwhile ends it too.
+    /// `resume_timeout` has passed; a close by the owner meanwhile ends it too.
     async fn resume(&mut self, last: Exit) -> Result<(), Exit> {
         // let the server see the old connection go at once
         self.ws = None;
-        let deadline = Instant::now() + self.config.connect_timeout;
+        let deadline = Instant::now() + self.config.resume_timeout;
         let mut pause = Duration::ZERO;
         let mut failure: Option<String> = None;
         let give_up = |failure: Option<String>| match failure {

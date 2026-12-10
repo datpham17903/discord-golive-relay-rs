@@ -518,6 +518,22 @@ fn test_wraparound_gap_is_nacked_across_the_boundary() {
 }
 
 #[test]
+fn test_huge_sequence_jump_requests_a_keyframe_without_nacks() {
+    let rig = rig(|_| {});
+    feed(&rig, &[rtp(105, 1, 1000, MEDIA_SSRC, true, None, &idr(0))]);
+    rig.sink.take();
+    feed(
+        &rig,
+        &[rtp(105, 20_000, 4000, MEDIA_SSRC, true, None, &idr(1))],
+    );
+    let sent = rig.sent_rtcp();
+    assert!(sent.iter().all(|(t, ..)| *t != RTCP_RTP_FEEDBACK));
+    assert_eq!(sent.len(), 1, "only the PLI goes out");
+    assert_eq!(rig.rx.stats()["video_nack_overflows"], 1);
+    assert!(!rig.rx.stats().contains_key("video_nack_sequences_added"));
+}
+
+#[test]
 fn test_unknown_payload_type_is_ignored() {
     let rig = rig(|_| {});
     let out = feed(&rig, &[rtp(99, 1, 0, MEDIA_SSRC, true, None, &idr(0))]);

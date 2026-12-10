@@ -16,6 +16,7 @@ const IP_DISCOVERY_PACKET_SIZE: usize = 74;
 const IP_DISCOVERY_PAYLOAD_LEN: u16 = 70;
 const IP_DISCOVERY_SEND: u16 = 1;
 const IP_DISCOVERY_RESPONSE: u16 = 2;
+const IP_DISCOVERY_RESEND: Duration = Duration::from_secs(1);
 const NATIVE_PING_RESPONSE: u32 = 0xF00D_1337;
 const NATIVE_PING_REQUEST: u32 = 0xCAFE_1337;
 const NATIVE_PING_SIZE: usize = 8;
@@ -54,11 +55,15 @@ pub fn discover_ip_socket(
     timeout: Duration,
 ) -> io::Result<(String, u16)> {
     let packet = ip_discovery_request(ssrc);
-    socket.send(&packet)?;
-
     let started = Instant::now();
+    let mut last_sent: Option<Instant> = None;
     let mut recv = [0u8; 2048];
     loop {
+        // UDP is lossy: repeat the request until a reply arrives
+        if last_sent.is_none_or(|at| at.elapsed() >= IP_DISCOVERY_RESEND) {
+            socket.send(&packet)?;
+            last_sent = Some(Instant::now());
+        }
         match socket.recv(&mut recv) {
             Ok(length) => {
                 if let Some(result) = parse_ip_discovery_response(&recv[..length], ssrc)? {
@@ -302,4 +307,32 @@ fn wait_for_stop(shared: &PingShared, duration: Duration) -> bool {
 
 pub fn seconds_to_duration(seconds: f64) -> Duration {
     Duration::from_secs_f64(seconds.max(0.001))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_discovery_resends_until_answered() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.connect(server.local_addr().unwrap()).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let ssrc = 7;
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            // drop the first request, answer the second
+            server.recv_from(&mut buf).unwrap();
+            let (_, from) = server.recv_from(&mut buf).unwrap();
+            let mut reply = ip_discovery_request(ssrc);
+            reply[..2].copy_from_slice(&IP_DISCOVERY_RESPONSE.to_be_bytes());
+            reply[8..17].copy_from_slice(b"192.0.2.1");
+            reply[72..].copy_from_slice(&4242u16.to_be_bytes());
+            server.send_to(&reply, from).unwrap();
+        });
+        let got = discover_ip_socket(&client, ssrc, Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got, ("192.0.2.1".to_owned(), 4242));
+    }
 }

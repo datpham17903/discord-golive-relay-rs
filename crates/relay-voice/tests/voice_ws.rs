@@ -633,7 +633,7 @@ async fn other_close_codes_are_not_resumed() {
 async fn resume_gives_up_when_the_server_is_gone() {
     let mut h = start(|c| {
         c.resume_on_drop = true;
-        c.connect_timeout = Duration::from_millis(500);
+        c.resume_timeout = Duration::from_millis(500);
     })
     .await;
     let _identify = h.server.recv_json().await;

@@ -457,6 +457,23 @@ impl Backoff {
     }
 }
 
+/// Floor on the wait before reconnecting: 1 s to resume, 1-5 s before a fresh IDENTIFY (Discord's
+/// op 9 guidance), so a session-invalidation loop cannot re-IDENTIFY back to back.
+fn min_reconnect_delay(resume: bool) -> Duration {
+    if resume {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs_f64(1.0 + fastrand::f64() * 4.0)
+    }
+}
+
+/// HELLO `heartbeat_interval` in ms; missing or non-finite falls back to the default, and the
+/// result is clamped to 1-120 s (a negative/NaN value would panic `Duration`, 0 would hot-loop).
+fn heartbeat_interval(ms: Option<f64>) -> Duration {
+    let ms = ms.filter(|m| m.is_finite()).unwrap_or(41_250.0);
+    Duration::from_secs_f64((ms / 1000.0).clamp(1.0, 120.0))
+}
+
 // ---------------------------------------------------------------------------------------------
 // transport compression
 
@@ -543,7 +560,7 @@ impl Task {
                         reason: e.to_string(),
                         resume: self.session_id.is_some(),
                     });
-                    let delay = backoff.delay();
+                    let delay = backoff.delay().max(min_reconnect_delay(true));
                     tokio::select! {
                         () = tokio::time::sleep(delay) => {}
                         () = self.ev_tx.closed() => return,
@@ -567,12 +584,15 @@ impl Task {
                         reason,
                         resume,
                     });
-                    if !lasted {
-                        let delay = backoff.delay();
-                        tokio::select! {
-                            () = tokio::time::sleep(delay) => {}
-                            () = self.ev_tx.closed() => return,
-                        }
+                    let delay = if lasted {
+                        Duration::ZERO
+                    } else {
+                        backoff.delay()
+                    };
+                    let delay = delay.max(min_reconnect_delay(resume));
+                    tokio::select! {
+                        () = tokio::time::sleep(delay) => {}
+                        () = self.ev_tx.closed() => return,
                     }
                     if self.drain_commands() {
                         return;
@@ -791,11 +811,8 @@ impl Task {
             }
             Some(op::HEARTBEAT) => return self.send_heartbeat(conn).await,
             Some(op::HELLO) => {
-                let ms = data
-                    .get("heartbeat_interval")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(41_250.0);
-                let interval = Duration::from_secs_f64(ms / 1000.0);
+                let interval =
+                    heartbeat_interval(data.get("heartbeat_interval").and_then(Value::as_f64));
                 conn.interval = Some(interval);
                 // Send a heartbeat immediately, then every interval.
                 if let Some(exit) = self.send_heartbeat(conn).await {
@@ -1027,6 +1044,31 @@ mod tests {
             heartbeat_payload(None, true).to_string(),
             r#"{"op":40,"d":{"qos":{"ver":27,"active":true,"reasons":["foregrounded","rtc_connected"]},"seq":null}}"#
         );
+    }
+
+    #[test]
+    fn heartbeat_interval_is_clamped() {
+        assert_eq!(
+            heartbeat_interval(Some(41_250.0)),
+            Duration::from_millis(41_250)
+        );
+        assert_eq!(heartbeat_interval(None), Duration::from_millis(41_250));
+        assert_eq!(
+            heartbeat_interval(Some(f64::NAN)),
+            Duration::from_millis(41_250)
+        );
+        assert_eq!(heartbeat_interval(Some(-5.0)), Duration::from_secs(1));
+        assert_eq!(heartbeat_interval(Some(0.0)), Duration::from_secs(1));
+        assert_eq!(heartbeat_interval(Some(1e12)), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn reconnect_floor_bounds() {
+        assert_eq!(min_reconnect_delay(true), Duration::from_secs(1));
+        for _ in 0..100 {
+            let d = min_reconnect_delay(false);
+            assert!(d >= Duration::from_secs(1) && d <= Duration::from_secs(5));
+        }
     }
 
     #[test]

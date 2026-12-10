@@ -26,6 +26,12 @@ use super::udp::{self, PingSender, UDPPing};
 const SEND_WOULD_BLOCK_TIMEOUT: Duration = Duration::from_millis(50);
 const SEND_WOULD_BLOCK_SLEEP: Duration = Duration::from_millis(1);
 const UDP_IDLE_SLEEP: Duration = Duration::from_millis(1);
+/// Poll interval once the socket has been silent for `UDP_IDLE_AFTER` (an idle connection
+/// otherwise wakes 1000 times a second).
+const UDP_QUIET_SLEEP: Duration = Duration::from_millis(5);
+const UDP_IDLE_AFTER: Duration = Duration::from_secs(1);
+/// Backoff after a persistent socket error so it cannot spin a core.
+const UDP_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const UDP_PACKET_BUFFER_SIZE: usize = 2048;
 const UDP_RECV_BATCH_SIZE: usize = 128;
 const UDP_DEFAULT_BUFFER_SIZE: usize = 4 * 1024 * 1024;
@@ -386,12 +392,20 @@ fn classify_udp_packet(data: &[u8]) -> Option<UdpPacketKind> {
 fn run_udp_reader(inner: Arc<UdpTransportInner>) {
     let mut buffer = [0u8; UDP_PACKET_BUFFER_SIZE];
     let mut packets = Vec::with_capacity(UDP_RECV_BATCH_SIZE);
+    let mut last_packet = Instant::now();
     while inner.reader_running.load(Ordering::SeqCst) {
         packets.clear();
         match inner.socket.recv(&mut buffer) {
-            Ok(length) => packets.push((buffer[..length].to_vec(), Instant::now())),
+            Ok(length) => {
+                last_packet = Instant::now();
+                packets.push((buffer[..length].to_vec(), last_packet));
+            }
             Err(err) if is_transient(&err) => {
-                thread::sleep(UDP_IDLE_SLEEP);
+                thread::sleep(if last_packet.elapsed() >= UDP_IDLE_AFTER {
+                    UDP_QUIET_SLEEP
+                } else {
+                    UDP_IDLE_SLEEP
+                });
                 continue;
             }
             Err(_) => {
@@ -401,6 +415,7 @@ fn run_udp_reader(inner: Arc<UdpTransportInner>) {
                         .invalid_packets_received
                         .fetch_add(1, Ordering::Relaxed);
                 }
+                thread::sleep(UDP_ERROR_BACKOFF);
                 continue;
             }
         }

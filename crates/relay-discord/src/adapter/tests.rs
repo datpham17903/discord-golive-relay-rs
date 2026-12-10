@@ -1437,3 +1437,15 @@ fn repair_sends_a_pli_when_the_receive_path_looks_healthy() {
         Repair::Pli
     );
 }
+
+#[test]
+fn test_output_dave_recovery_is_rate_limited() {
+    let t0 = Instant::now();
+    let mut last = None;
+    assert!(take_dave_recovery(&mut last, t0));
+    assert!(!take_dave_recovery(&mut last, t0 + Duration::from_secs(5)));
+    assert!(take_dave_recovery(
+        &mut last,
+        t0 + DAVE_RECOVERY_MIN_INTERVAL
+    ));
+}

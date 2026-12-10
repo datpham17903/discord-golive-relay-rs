@@ -138,7 +138,10 @@ impl AV1Depacketizer {
             let element_len = if has_size {
                 let (obu_len, leb_len) = read_leb128(&payload[offset..])?;
                 offset += leb_len;
-                if offset + obu_len > payload.len() {
+                if offset
+                    .checked_add(obu_len)
+                    .is_none_or(|end| end > payload.len())
+                {
                     return Err(PacketError::InvalidPayload);
                 }
                 obu_len
@@ -708,4 +711,19 @@ fn rebuild_obu(obu: &[u8], omit_size: bool) -> Result<Vec<u8>, PacketError> {
     }
     rebuilt.extend_from_slice(payload);
     Ok(rebuilt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_leb128_length_is_rejected_without_panic() {
+        let mut depacketizer = AV1Depacketizer::new();
+        // aggregation header, then a LEB128 length of usize::MAX
+        let mut payload = vec![0x00];
+        payload.extend_from_slice(&[0xFF; 9]);
+        payload.push(0x01);
+        assert!(depacketizer.push_packet(&payload, true, 1, 100).is_err());
+    }
 }

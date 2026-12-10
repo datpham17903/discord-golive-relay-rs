@@ -143,6 +143,8 @@ struct State {
     /// Rate limits of `repair_receive`.
     last_reconnect: Option<Instant>,
     last_dave_recovery: Option<Instant>,
+    /// Rate limit of the DAVE recovery of our own output.
+    last_out_dave_recovery: Option<Instant>,
 }
 
 /// What `repair_receive` does.
@@ -1457,9 +1459,54 @@ impl Inner {
                     json!({"kind": "Disconnected", "stream_key": key}),
                 );
             }
+            ClientEvent::DaveError {
+                stream_key: Some(key),
+                error,
+            } => {
+                self.log(
+                    "voice_event",
+                    json!({"kind": "DaveError", "stream_key": key, "error": error}),
+                );
+                let mut st = self.st.lock();
+                if let Some(out) = st.out.clone()
+                    && out.key() == key
+                {
+                    recover_output_dave(&out, &mut st.last_out_dave_recovery, None, &self.log);
+                }
+            }
             other => self.log("voice_event", json!({"kind": format!("{other:?}")})),
         }
     }
+}
+
+/// Takes the slot of a DAVE recovery of an output: `false` while the previous one is too recent.
+pub(crate) fn take_dave_recovery(last: &mut Option<Instant>, now: Instant) -> bool {
+    let due = last.is_none_or(|at| now.saturating_duration_since(at) >= DAVE_RECOVERY_MIN_INTERVAL);
+    if due {
+        *last = Some(now);
+    }
+    due
+}
+
+/// A DAVE error on one of our own streams: a failed commit leaves the sender unable to encrypt
+/// (frames go out unencrypted or are dropped) until the session is repaired.
+pub(crate) fn recover_output_dave(
+    out: &StreamClient,
+    last: &mut Option<Instant>,
+    account: Option<u64>,
+    log: &LogFn,
+) {
+    if !take_dave_recovery(last, Instant::now()) {
+        return;
+    }
+    let result = match out.recover_dave() {
+        Ok(sent) => format!("sent {sent}"),
+        Err(e) => format!("failed: {e}"),
+    };
+    log(
+        "output_dave_recover",
+        json!({"account": account, "result": result}),
+    );
 }
 
 fn end_stream(st: &mut State, out: &mut Vec<AdapterEvent>) {

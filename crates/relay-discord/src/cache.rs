@@ -230,7 +230,12 @@ pub struct Cache {
     ready_guild_order: Vec<u64>,
     streams: HashMap<StreamKey, StreamState>,
     users: HashMap<u64, UserInfo>,
+    /// `users.len()` after the last prune.
+    users_pruned_to: usize,
 }
+
+/// The user map is not pruned below this size.
+const USER_PRUNE_MIN: usize = 4096;
 
 fn snowflake(v: &Value) -> Option<u64> {
     match v {
@@ -538,8 +543,27 @@ impl Cache {
         }
     }
 
+    /// Drops users that are neither self, a guild member nor in a voice state. Runs only once the
+    /// map has doubled since the last prune (and past `USER_PRUNE_MIN`), so it is amortised O(1).
+    fn prune_users(&mut self) {
+        if self.users.len() < USER_PRUNE_MIN.max(self.users_pruned_to.saturating_mul(2)) {
+            return;
+        }
+        let self_id = self.self_id;
+        let guilds = &self.guilds;
+        self.users.retain(|id, _| {
+            Some(*id) == self_id
+                || guilds
+                    .values()
+                    .any(|g| g.members.contains_key(id) || g.voice_states.contains_key(id))
+        });
+        self.users_pruned_to = self.users.len();
+    }
+
     fn note_user(&mut self, user: &Value) -> Option<u64> {
         let id = user.get("id").and_then(snowflake)?;
+        // Before inserting, so the user being noted is never the one pruned.
+        self.prune_users();
         let info = self.users.entry(id).or_default();
         if let Some(v) = user.get("username").and_then(Value::as_str) {
             info.username = Some(v.to_owned());

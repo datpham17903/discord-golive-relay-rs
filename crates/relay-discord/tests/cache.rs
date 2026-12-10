@@ -403,3 +403,23 @@ fn ready_user_name_is_known() {
     );
     assert_eq!(c.display_name(10, 99).as_deref(), Some("Me"));
 }
+
+#[test]
+fn unreferenced_users_are_pruned_but_members_and_self_are_kept() {
+    let mut c = Cache::new();
+    c.apply("READY", &ready());
+    c.apply(
+        "GUILD_MEMBER_ADD",
+        &json!({"guild_id": "10", "user": {"id": "20", "username": "kept"}}),
+    );
+    for id in 1000..6000u64 {
+        // DM authors: no guild, so never referenced by a member list.
+        c.apply(
+            "MESSAGE_CREATE",
+            &json!({"author": {"id": id.to_string(), "username": "dm"}}),
+        );
+    }
+    assert_eq!(c.display_name(10, 20).as_deref(), Some("kept"));
+    assert_eq!(c.display_name(10, 1000), None);
+    assert!(c.display_name(10, 5999).is_some());
+}

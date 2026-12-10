@@ -628,7 +628,12 @@ async fn pump(
             return;
         }
     }
+    // The event channel ended without a Closed event (the websocket task died): tell the owner.
     shared.closed.store(true, Ordering::Relaxed);
+    let _ = tx.send(ConnEvent::Closed {
+        code: None,
+        reason: "voice websocket ended".to_owned(),
+    });
 }
 
 fn json_u64(value: &Value) -> Option<u64> {

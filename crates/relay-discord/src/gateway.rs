@@ -14,7 +14,7 @@
 //!   never replayed onto the next session.
 
 use std::fmt;
-use std::io::Write as _;
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -479,17 +479,42 @@ fn heartbeat_interval(ms: Option<f64>) -> Duration {
 
 /// One streaming zstd decoder per connection; every WS message is a complete gateway message but
 /// the compression context spans messages.
-struct ZstdStream(zstd::stream::write::Decoder<'static, Vec<u8>>);
+struct ZstdStream(zstd::stream::write::Decoder<'static, CappedVec>);
+
+/// Upper bound for one decompressed gateway message; far above the largest GUILD_CREATE.
+const MAX_DECOMPRESSED: usize = 64 * 1024 * 1024;
+
+/// Output sink that fails instead of growing past `MAX_DECOMPRESSED`.
+struct CappedVec(Vec<u8>);
+
+impl Write for CappedVec {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + buf.len() > MAX_DECOMPRESSED {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decompressed payload too large",
+            ));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 impl ZstdStream {
     fn new() -> std::io::Result<Self> {
-        Ok(Self(zstd::stream::write::Decoder::new(Vec::new())?))
+        Ok(Self(zstd::stream::write::Decoder::new(CappedVec(
+            Vec::new(),
+        ))?))
     }
 
     fn decompress(&mut self, data: &[u8]) -> std::io::Result<String> {
         self.0.write_all(data)?;
         self.0.flush()?;
-        String::from_utf8(std::mem::take(self.0.get_mut()))
+        String::from_utf8(std::mem::take(&mut self.0.get_mut().0))
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 }
@@ -1096,5 +1121,15 @@ mod tests {
             let chunk = std::mem::take(enc.get_mut());
             assert_eq!(dec.decompress(&chunk).unwrap(), msg);
         }
+    }
+
+    #[test]
+    fn zstd_stream_rejects_oversized_output() {
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        enc.write_all(&vec![b' '; MAX_DECOMPRESSED + 1]).unwrap();
+        enc.flush().unwrap();
+        let chunk = std::mem::take(enc.get_mut());
+        let mut dec = ZstdStream::new().unwrap();
+        assert!(dec.decompress(&chunk).is_err());
     }
 }

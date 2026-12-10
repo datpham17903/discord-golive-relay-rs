@@ -22,7 +22,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::adapter::{CONNECT_TIMEOUT, swap_source};
+use crate::adapter::{CONNECT_TIMEOUT, recover_output_dave, swap_source};
 use crate::api::{
     AdapterError, ApiFuture, BoxFuture, LogFn, OutputAdapter, OutputSource, PoolEventSink,
     SourceFactory,
@@ -121,6 +121,7 @@ struct State {
     /// `OutCodecChanged`.
     codec_hook: Option<(String, u64, u64)>,
     pump: Option<JoinHandle<()>>,
+    last_dave_recovery: Option<Instant>,
 }
 
 struct Inner {
@@ -595,6 +596,26 @@ impl Inner {
                         attempt,
                         codec: codec.to_ascii_uppercase(),
                     });
+                }
+            }
+            ClientEvent::DaveError {
+                stream_key: Some(key),
+                error,
+            } => {
+                self.log(
+                    "voice_event",
+                    json!({"account": self.opts.user_id, "kind": "DaveError", "stream_key": key, "error": error}),
+                );
+                let mut st = self.st.lock();
+                if let Some(out) = st.out.clone()
+                    && out.key() == key
+                {
+                    recover_output_dave(
+                        &out,
+                        &mut st.last_dave_recovery,
+                        Some(self.opts.user_id),
+                        &self.log,
+                    );
                 }
             }
             other => self.log(

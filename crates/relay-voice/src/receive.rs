@@ -46,6 +46,11 @@ const DAVE_SIZE_SIZE: usize = 1;
 const DAVE_MARKER: [u8; 2] = [0xFA, 0xFA];
 const DAVE_MIN_SIZE: usize = DAVE_TAG_SIZE + DAVE_SIZE_SIZE + DAVE_MARKER.len();
 const VIDEO_CLOCK_RATE: u32 = 90_000;
+/// A video stream silent this long has its receive state dropped.
+const VIDEO_STATE_IDLE: Duration = Duration::from_secs(60);
+const VIDEO_PRUNE_INTERVAL: Duration = Duration::from_secs(10);
+/// Packets of one unfinished frame kept for its RTP info; beyond this the frame is abandoned.
+const MAX_FRAME_PACKETS: usize = 8192;
 const AUDIO_CLOCK_RATE: u32 = 48_000;
 
 // ---------------------------------------------------------------------------------------------
@@ -520,6 +525,9 @@ struct RxState {
     old_sequence_run: HashMap<u32, u32>,
     pending_nacks: HashMap<u32, HashMap<u16, PendingNack>>,
     reorder: HashMap<(u32, u8), ReorderBuffer>,
+    /// Last packet time per video stream, for dropping state of streams that went away.
+    video_seen: HashMap<(u32, u8), Instant>,
+    last_video_prune: Option<Instant>,
     startup_plis: HashSet<u32>,
     pending_dave: VecDeque<PendingDaveFrame>,
     /// ssrc to (sender NTP unix seconds, RTP timestamp, clock rate).
@@ -890,6 +898,11 @@ impl Receiver {
 
     /// `_decode_video_packets`.
     fn decode_video_packets(&self, st: &mut RxState, received: Received, out: &mut Vec<Packet>) {
+        st.video_seen.insert(
+            (received.ssrc, received.decoded.payload_type),
+            received.received_at,
+        );
+        Self::prune_idle_video(st, received.received_at);
         let ready = if self.cfg.rtx_enabled {
             let key = (received.ssrc, received.decoded.payload_type);
             let now = received.received_at;
@@ -910,6 +923,42 @@ impl Receiver {
                 out.push(frame);
             }
         }
+    }
+
+    /// Drops the per-stream state of video streams silent for [`VIDEO_STATE_IDLE`]. Runs at most
+    /// once per [`VIDEO_PRUNE_INTERVAL`], so the packet path stays cheap.
+    fn prune_idle_video(st: &mut RxState, now: Instant) {
+        if st
+            .last_video_prune
+            .is_some_and(|t| now.saturating_duration_since(t) < VIDEO_PRUNE_INTERVAL)
+        {
+            return;
+        }
+        st.last_video_prune = Some(now);
+        st.video_seen
+            .retain(|_, seen| now.saturating_duration_since(*seen) < VIDEO_STATE_IDLE);
+        let live: HashSet<u32> = st.video_seen.keys().map(|k| k.0).collect();
+        let seen = &st.video_seen;
+        st.depacketizers.retain(|k, _| seen.contains_key(k));
+        st.frame_rtp.retain(|k, _| seen.contains_key(k));
+        st.frame_first_at.retain(|k, _| seen.contains_key(k));
+        let gone: Vec<(u32, u8)> = st
+            .reorder
+            .keys()
+            .filter(|k| !seen.contains_key(*k))
+            .copied()
+            .collect();
+        if !gone.is_empty() {
+            let removed: HashMap<(u32, u8), ReorderBuffer> = gone
+                .iter()
+                .filter_map(|k| st.reorder.remove_entry(k))
+                .collect();
+            merge_stats(&mut st.retired_reorder, reorder_totals(&removed));
+        }
+        st.last_sequence.retain(|s, _| live.contains(s));
+        st.old_sequence_run.retain(|s, _| live.contains(s));
+        st.pending_nacks.retain(|s, _| live.contains(s));
+        st.report_states.retain(|s, _| live.contains(s));
     }
 
     /// `_decode_video_frame`.
@@ -935,7 +984,15 @@ impl Receiver {
         if building.is_empty() {
             st.frame_first_at.insert(key, p.received_at);
         }
-        building.push(p.rtp_packet.clone());
+        if building.len() >= MAX_FRAME_PACKETS {
+            building.clear();
+            st.frame_first_at.insert(key, p.received_at);
+            self.stat(st, "video_frame_packets_overflow", 1);
+            let building = st.frame_rtp.entry(key).or_default();
+            building.push(p.rtp_packet.clone());
+        } else {
+            building.push(p.rtp_packet.clone());
+        }
         let frame = match pushed {
             Ok(Some(frame)) => frame,
             Ok(None) => {

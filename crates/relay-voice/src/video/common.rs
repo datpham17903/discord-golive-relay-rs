@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::rtp::{MediaPacket, RtpPacket};
 
 pub(super) const DEFAULT_MTU: usize = 1200;
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 fn fallback_random_bytes<const N: usize>() -> [u8; N] {
     let nanos = SystemTime::now()
@@ -54,6 +55,10 @@ pub(super) struct DepacketizerState {
 
 impl DepacketizerState {
     pub(super) fn begin_packet(&mut self, sequence: u16, timestamp: u32) {
+        // A frame that never ends must not grow without bound: drop it as a loss.
+        if self.frame.len() > MAX_FRAME_BYTES {
+            self.discard_frame();
+        }
         if self.timestamp != Some(timestamp) {
             self.reset(timestamp);
             if let Some(prev) = self.prev_sequence
@@ -204,6 +209,16 @@ mod tests {
         state.finish_frame();
         state.begin_packet(5, 300);
         assert!(!state.is_discarding());
+    }
+
+    #[test]
+    fn oversized_frame_is_discarded() {
+        let mut state = DepacketizerState::default();
+        state.begin_packet(1, 100);
+        state.frame.resize(MAX_FRAME_BYTES + 1, 0);
+        state.begin_packet(2, 100);
+        assert!(state.is_discarding());
+        assert!(state.frame.is_empty());
     }
 
     #[test]

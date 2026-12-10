@@ -1181,11 +1181,14 @@ impl Service {
         if !c.restart_pending || c.shutdown_requested {
             return;
         }
-        let state = self.sup.lock().state();
-        if matches!(
-            state,
-            RelayState::Idle | RelayState::Disabled | RelayState::Fatal
-        ) {
+        let (state, in_voice) = {
+            let sup = self.sup.lock();
+            (sup.state(), sup.in_voice())
+        };
+        // a prejoined idle ingest is waiting for the target: restarting would lose that head start
+        if matches!(state, RelayState::Disabled | RelayState::Fatal)
+            || (state == RelayState::Idle && !in_voice)
+        {
             c.restart_now = true;
             self.log("restart_now", json!({}));
             self.request_shutdown_locked(c);
@@ -1905,6 +1908,10 @@ impl Service {
                     self.pool_event(c, PoolEvent::SessionHold { generation, reason });
                     self.codec_event(c, CodecEvent::Hold);
                     let epoch = self.gen_epoch().1;
+                    self.log(
+                        "set_output",
+                        json!({"enabled": false, "generation": generation, "epoch": epoch}),
+                    );
                     self.send(SetOutput {
                         generation,
                         epoch,
@@ -1915,6 +1922,10 @@ impl Service {
                     self.hot.lock().last_idr_req = f64::NEG_INFINITY;
                     self.publisher.set_source(generation, epoch);
                     self.publisher.set_slate(c.slate.clone());
+                    self.log(
+                        "set_output",
+                        json!({"enabled": true, "generation": generation, "epoch": epoch}),
+                    );
                     self.send(SetOutput {
                         generation,
                         epoch,
@@ -1977,6 +1988,10 @@ impl Service {
                     if let Some(a) = &c.adapter {
                         a.set_epoch(epoch);
                     }
+                    self.log(
+                        "pipeline_rebuild",
+                        json!({"generation": generation, "epoch": epoch}),
+                    );
                     self.send(ResetPipeline { generation, epoch });
                 }
                 Action::RequestInputKeyframe { method, .. } => match method {
@@ -3783,13 +3798,20 @@ impl Service {
                 };
                 self.codec_event(c, CodecEvent::SourceCodec { codec, eligible });
             }
-            WorkerEventKind::FreshFrame => self.handle(
-                c,
-                Event::FreshFrame {
-                    generation: ev.generation,
-                    epoch: ev.epoch,
-                },
-            ),
+            WorkerEventKind::FreshFrame => {
+                // one per accepted entry point while held, else one per output restart
+                self.log(
+                    "fresh_frame",
+                    json!({"generation": ev.generation, "epoch": ev.epoch}),
+                );
+                self.handle(
+                    c,
+                    Event::FreshFrame {
+                        generation: ev.generation,
+                        epoch: ev.epoch,
+                    },
+                );
+            }
             WorkerEventKind::NeedKeyframe => self.request_pli_locked(c),
             WorkerEventKind::KeyWait => self.log("key_wait", Value::Object(ev.data)),
             WorkerEventKind::Keyframe => {

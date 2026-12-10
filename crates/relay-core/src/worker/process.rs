@@ -110,6 +110,10 @@ pub struct WorkerStats {
     pub stale_ignored: u64,
     pub passthrough_frames: u64,
     pub gap_frames: u64,
+    /// Entry points accepted by passthrough, whether or not the output is on.
+    pub keys_accepted: u64,
+    /// H.264 IDRs without in-band parameter sets (not usable as an entry point).
+    pub idr_without_ps: u64,
 }
 
 /// Bounded channels with the limits the worker and its handle agree on.
@@ -443,7 +447,10 @@ impl Worker {
         }
         let h264 = m.codec == "H264";
         let key = if h264 && !adaptive {
-            h264_is_idr(&m.data) && has_parameter_sets(&m.data)
+            let idr = h264_is_idr(&m.data);
+            let key = idr && has_parameter_sets(&m.data);
+            self.stats.idr_without_ps += u64::from(idr && !key);
+            key
         } else {
             bitstream::is_entry_point(&m.codec, &m.data)
         };
@@ -531,6 +538,7 @@ impl Worker {
         self.pt_active = true;
         self.pt_decided = true;
         self.need_key = false;
+        self.stats.keys_accepted += 1;
         self.last_key_request = f64::NEG_INFINITY;
         if self.canvas.is_none() {
             self.canvas = Some(dims);
@@ -545,7 +553,9 @@ impl Worker {
                     "frame_format": m.codec.to_lowercase(),
                 }),
             );
-        } else if self.announce_fresh {
+        } else if self.announce_fresh || !self.output_enabled {
+            // While the output is off (a supervisor hold) every entry point is news: the hold only
+            // ends on a fresh frame, and nothing else would announce one.
             self.announce_fresh = false;
             self.event(WorkerEventKind::FreshFrame, json!({}));
         }
@@ -765,6 +775,12 @@ impl Worker {
                 "stale_ignored": s.stale_ignored,
                 "passthrough_frames": s.passthrough_frames,
                 "gap_frames": s.gap_frames,
+                "keys_accepted": s.keys_accepted,
+                "idr_without_ps": s.idr_without_ps,
+                // 0/1: the service keeps only numeric stats
+                "output_enabled": u8::from(self.output_enabled),
+                "pt_active": u8::from(self.pt_active),
+                "need_key": u8::from(self.need_key),
             }),
         );
     }

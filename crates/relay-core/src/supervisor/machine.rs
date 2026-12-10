@@ -53,6 +53,8 @@ const KEYFRAME_ORDER: [KeyframeMethod; 3] = [
 ];
 /// Consecutive fast watch retries before the parent voice client is rebuilt.
 const FAST_WATCH_LEAVE_AFTER: u32 = 3;
+/// Consecutive hold deadlines with a live source and no fresh frame before the pipeline is rebuilt.
+const HOLD_REBUILD_CYCLES: u32 = 2;
 
 /// `_SESSION`: CONNECTING, RELAYING, HOLD.
 fn in_session(state: RelayState) -> bool {
@@ -92,6 +94,9 @@ pub struct SupervisorConfig {
     pub watch_retry_interval: f64,
     /// After this long of fast watch retries, normal backoff resumes.
     pub watch_retry_cap: f64,
+    /// A granted watch with no first frame after `first_media_timeout` is kept (repaired in
+    /// place) this much longer before it is dropped: a full stream may not give its slot back.
+    pub first_media_keep_slot: f64,
     /// Adaptive codec mode: the output may negotiate any codec in `CODEC_ORDER`.
     pub adaptive: bool,
 }
@@ -126,6 +131,7 @@ impl SupervisorConfig {
             prejoin_voice: false,
             watch_retry_interval: 1.0,
             watch_retry_cap: 300.0,
+            first_media_keep_slot: 60.0,
             adaptive: false,
         }
     }
@@ -206,9 +212,12 @@ pub struct Supervisor {
     ownership_ok: bool,
     connect_started: f64,
     ready_at: Option<f64>,
+    first_frame_at: Option<f64>,
     media_seen: bool,
     hold_reason: Option<HoldReason>,
     hold_deadline: Option<f64>,
+    /// Hold deadlines passed in a row with a live source and still no fresh frame.
+    hold_cycles: u32,
     fresh: bool,
     kf_last: Option<f64>,
     kf_idx: usize,
@@ -269,9 +278,11 @@ impl Supervisor {
             ownership_ok: false,
             connect_started: 0.0,
             ready_at: None,
+            first_frame_at: None,
             media_seen: false,
             hold_reason: None,
             hold_deadline: None,
+            hold_cycles: 0,
             fresh: false,
             kf_last: None,
             kf_idx: 0,
@@ -285,6 +296,11 @@ impl Supervisor {
 
     pub fn prejoin_voice(&self) -> bool {
         self.cfg.prejoin_voice
+    }
+
+    /// Whether the ingest is in (or joining) the voice channel.
+    pub fn in_voice(&self) -> bool {
+        self.in_voice
     }
 
     pub fn routing(&self) -> Routing {
@@ -413,9 +429,11 @@ impl Supervisor {
         self.ownership_ok = false;
         self.connect_started = 0.0;
         self.ready_at = None;
+        self.first_frame_at = None;
         self.media_seen = false;
         self.hold_reason = None;
         self.hold_deadline = None;
+        self.hold_cycles = 0;
         self.fresh = false;
         self.kf_last = None;
         self.kf_idx = 0;
@@ -665,6 +683,7 @@ impl Supervisor {
             {
                 self.has_frame = true;
                 self.fresh = true;
+                self.first_frame_at.get_or_insert(now);
             }
             Event::OutputReady {
                 generation,
@@ -1191,6 +1210,27 @@ impl Supervisor {
                 .ready_at
                 .is_some_and(|at| now - at >= self.cfg.first_media_timeout)
         {
+            let waited = self.ready_at.map_or(0.0, |at| now - at);
+            if waited < self.cfg.first_media_timeout + self.cfg.first_media_keep_slot {
+                // The watch holds a slot (e.g. the target's network is recovering): repair it in
+                // place instead of dropping it, which would give the slot to a waiting viewer.
+                if self
+                    .kf_last
+                    .is_none_or(|last| now - last >= self.cfg.keyframe_step_seconds)
+                {
+                    let method = if self.cfg.keyframe_methods.contains(&KeyframeMethod::Repair) {
+                        KeyframeMethod::Repair
+                    } else {
+                        KeyframeMethod::Pli
+                    };
+                    acts.push(Action::RequestInputKeyframe {
+                        generation: self.generation,
+                        method,
+                    });
+                    self.kf_last = Some(now);
+                }
+                return;
+            }
             self.stop(
                 StopReason::ConnectFailed,
                 now,
@@ -1201,10 +1241,13 @@ impl Supervisor {
                 },
             );
             return;
-        } else if self
-            .ready_at
-            .is_some_and(|at| now - at >= self.cfg.connect_timeout)
-        {
+        } else if self.ready_at.is_some_and(|at| {
+            // a first frame that came late (slot kept) restarts the clock for the output
+            let late = self
+                .first_frame_at
+                .map_or(at, |f| f - self.cfg.first_media_timeout);
+            now - at.max(late) >= self.cfg.connect_timeout
+        }) {
             // Joined and watching but the gate never opened: output not ready or source not LIVE.
             self.stop(
                 StopReason::ConnectFailed,
@@ -1237,6 +1280,7 @@ impl Supervisor {
         self.state = RelayState::Relaying;
         self.hold_reason = None;
         self.hold_deadline = None;
+        self.hold_cycles = 0;
         self.retry.reset();
         self.watch_retry_since = None;
         self.fast_fails = 0;
@@ -1276,6 +1320,7 @@ impl Supervisor {
         } else {
             Some(now + self.cfg.hold_timeout)
         };
+        self.hold_cycles = 0;
         self.fresh = false;
         self.kf_last = None;
         self.kf_idx = 0;
@@ -1315,6 +1360,13 @@ impl Supervisor {
                 self.hold_deadline = Some(now + self.cfg.hold_timeout);
                 self.kf_idx = 0;
                 self.kf_last = None;
+                self.hold_cycles += 1;
+                if self.hold_cycles >= HOLD_REBUILD_CYCLES {
+                    // Keyframe requests alone did not end the hold: reset the pipeline so the
+                    // worker announces its next entry point. The watch (and its slot) is kept.
+                    self.hold_cycles = 0;
+                    self.rebuild(acts, true);
+                }
                 self.recover(now, acts);
                 return;
             }

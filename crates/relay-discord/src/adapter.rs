@@ -60,6 +60,8 @@ const REQUEST_QUALITY: u32 = 100;
 const REPAIR_STALE: Duration = Duration::from_secs(3);
 const RECONNECT_MIN_INTERVAL: Duration = Duration::from_secs(15);
 const DAVE_RECOVERY_MIN_INTERVAL: Duration = Duration::from_secs(10);
+/// At most one `pli_skipped` log per this long.
+const PLI_SKIP_LOG_INTERVAL_S: f64 = 10.0;
 
 /// What the adapter needs from the config (`cfg.discord`, `control`, `codecs`, `runtime`,
 /// `logging`) plus the knobs the tests turn.
@@ -186,6 +188,10 @@ struct Hot {
     generation: u64,
     epoch: u64,
     video_ssrc: Option<u32>,
+    /// The SSRC of the last video request of this watch; survives an RTC reconnect (logging).
+    requested_ssrc: Option<u32>,
+    /// Rate limit of the `pli_skipped` log.
+    last_pli_skip: f64,
     last_seq: HashMap<u32, u16>,
     gaps: GapTracker,
     /// Per media type: audio (0), video (1).
@@ -254,6 +260,8 @@ impl DiscordAdapter {
                 generation: 0,
                 epoch: 0,
                 video_ssrc: None,
+                requested_ssrc: None,
+                last_pli_skip: f64::NEG_INFINITY,
                 last_seq: HashMap::new(),
                 gaps: GapTracker::default(),
                 last_progress: [f64::NEG_INFINITY; 2],
@@ -1040,6 +1048,7 @@ impl Inner {
             hot.generation = generation;
             hot.epoch = epoch;
             hot.video_ssrc = None;
+            hot.requested_ssrc = None;
             hot.last_seq.clear();
             hot.gaps.clear();
             hot.sc = None;
@@ -1180,7 +1189,19 @@ impl Inner {
     }
 
     async fn request_pli(&self) -> Result<(), AdapterError> {
-        let ssrc = self.hot.lock().video_ssrc;
+        let (ssrc, skipped) = {
+            let mut hot = self.hot.lock();
+            let now = monotonic();
+            let skipped =
+                hot.video_ssrc.is_none() && now - hot.last_pli_skip >= PLI_SKIP_LOG_INTERVAL_S;
+            if skipped {
+                hot.last_pli_skip = now;
+            }
+            (hot.video_ssrc, skipped)
+        };
+        if skipped {
+            self.log("pli_skipped", json!({"reason": "no_ssrc"}));
+        }
         let sc = self.st.lock().sc.clone();
         if let (Some(sc), Some(ssrc)) = (sc, ssrc) {
             sc.send_pli(ssrc)?;
@@ -1364,7 +1385,8 @@ impl Inner {
                 message = Ingress::Video(ingress_video(packet, ids, received, rtcp, gap));
                 if hot.video_ssrc != Some(packet.ssrc) {
                     hot.video_ssrc = Some(packet.ssrc);
-                    request = hot.sc.clone().map(|sc| (packet.ssrc, sc));
+                    let prev = hot.requested_ssrc.replace(packet.ssrc);
+                    request = hot.sc.clone().map(|sc| (packet.ssrc, prev, sc));
                 }
             } else {
                 message = Ingress::Audio(ingress_audio(packet, ids, received, rtcp));
@@ -1386,7 +1408,8 @@ impl Inner {
                     }
                 });
         }
-        if let Some((ssrc, sc)) = request {
+        if let Some((ssrc, prev, sc)) = request {
+            self.log("video_request", json!({"ssrc": ssrc, "prev_ssrc": prev}));
             let result = sc
                 .request_video(ssrc, REQUEST_QUALITY)
                 .and_then(|()| sc.send_pli(ssrc));

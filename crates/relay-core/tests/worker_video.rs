@@ -683,6 +683,39 @@ fn test_set_output_false_stops_egress_and_true_waits_for_fresh_frame() {
 }
 
 #[test]
+fn test_entry_point_while_output_off_announces_fresh_frame() {
+    // A supervisor hold turns the output off and ends only on a fresh frame (prod 2026-12-09:
+    // media came back after an RTC reconnect, IDRs arrived, the hold never ended).
+    let aus = h264_stream(&idr240(), 120);
+    let mut r = make_worker(profile());
+    let now = feed(&mut r, &aus[..60], T0);
+    let n = r.video().len();
+    r.handle(
+        Ingress::SetOutput(SetOutput {
+            generation: 1,
+            epoch: 0,
+            enabled: false,
+        }),
+        now,
+    );
+    assert!(r.events(FreshFrame).is_empty());
+    feed_from(&mut r, &aus[60..120], now + 1.0 / FPS as f64, 0, 60);
+    assert!(!r.events(FreshFrame).is_empty());
+    assert_eq!(r.video().len(), n); // still nothing forwarded while off
+    // entry points are counted whether or not the output is on, and the state is reported
+    assert_eq!(r.w.stats.keys_accepted, 2);
+    assert_eq!(r.w.stats.idr_without_ps, 0);
+    r.w.last_stats = Some(0.0);
+    r.w.tick(now + 10.0);
+    let stats = r.events(Stats);
+    let data = &stats.last().unwrap().data;
+    assert_eq!(data["keys_accepted"], 2);
+    assert_eq!(data["output_enabled"], 0);
+    assert_eq!(data["pt_active"], 1);
+    assert_eq!(data["need_key"], 0);
+}
+
+#[test]
 fn test_stale_generation_and_epoch_ignored() {
     let aus = h264_stream(&idr240(), 30);
     let mut r = make_worker(profile());
@@ -1241,9 +1274,14 @@ fn test_stats_event_keys_are_passthrough_only() {
             "frames_out",
             "gap_frames",
             "idr",
+            "idr_without_ps",
             "ingress_dropped",
             "jitter_buffer_ms",
+            "keys_accepted",
+            "need_key",
+            "output_enabled",
             "passthrough_frames",
+            "pt_active",
             "stale_ignored",
         ]
     );

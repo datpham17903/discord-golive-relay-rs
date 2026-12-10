@@ -545,10 +545,39 @@ fn test_connect_timeouts() {
     sup.handle(joined(g, "s1"), 0.5);
     sup.handle(watching(g), 0.5);
     assert_eq!(tick(&mut sup, 10.0), vec![]);
+    // no first media: the watch slot is kept and repaired in place, then dropped
+    let acts = tick(&mut sup, 10.5);
+    assert!(!has_teardown(&acts));
+    assert!(has_keyframe(&acts, KeyframeMethod::Repair));
+    assert!(!has_teardown(&tick(&mut sup, 70.4)));
     assert!(has_teardown_reason(
-        &tick(&mut sup, 10.5),
+        &tick(&mut sup, 70.5),
         StopReason::ConnectFailed
     ));
+}
+
+#[test]
+fn test_no_first_media_keeps_the_watch_slot_until_media_returns() {
+    let mut sup = make_cfg(|c| c.keyframe_step_seconds = 3.0);
+    let (g, e) = start(&mut sup, 0.0);
+    sup.handle(joined(g, "s1"), 0.5);
+    sup.handle(watching(g), 0.5);
+    for t in [10.5, 13.5, 16.5] {
+        let acts = tick(&mut sup, t);
+        assert!(!has_teardown(&acts), "t={t}");
+        assert!(has_keyframe(&acts, KeyframeMethod::Repair), "t={t}");
+    }
+    assert!(!has_keyframe(&tick(&mut sup, 17.0), KeyframeMethod::Repair));
+    // the target's media comes back 40 s in, on the same watch
+    sup.handle(progress(g, 40.0), 40.0);
+    let acts = sup.handle(first_frame(g, e, 1, 1), 40.0);
+    assert!(has!(&acts, Action::CreateOutput { .. }));
+    // the output clock restarts from the late first frame
+    assert!(!has_teardown(&tick(&mut sup, 44.0)));
+    sup.handle(progress(g, 44.5), 44.5);
+    let acts = sup.handle(output_ready(g, "H264"), 44.5);
+    assert!(has_open_gate_for(&acts, g, e));
+    assert_eq!(sup.status(44.5).state, RelayState::Relaying);
 }
 
 #[test]
@@ -987,6 +1016,71 @@ fn test_hold_deadline_with_live_source_keeps_the_session() {
     let acts = tick(&mut sup, 23.0);
     assert!(has_keyframe(&acts, KeyframeMethod::Pli));
     assert!(!has_keyframe(&acts, KeyframeMethod::Rewatch));
+}
+
+#[test]
+fn test_hold_second_live_deadline_rebuilds_and_keeps_the_watch() {
+    let mut sup = make_cfg(|c| c.keyframe_step_seconds = 3.0);
+    let (g, e) = relaying(&mut sup, 0.0);
+    sup.handle(worker_failed(g, e), 2.0);
+    let e = sup.status(2.0).epoch;
+    // the source stays live, no fresh frame: the first deadline (17) only restarts recovery
+    let mut t = 5.0;
+    while t < 32.0 {
+        sup.handle(progress(g, t - 0.1), t - 0.1);
+        let acts = tick(&mut sup, t);
+        assert!(!has!(&acts, Action::RebuildPipeline { .. }), "t={t}");
+        t += 3.0;
+    }
+    // the second one rebuilds the pipeline, without a rewatch or a stop
+    sup.handle(progress(g, 31.9), 31.9);
+    let acts = tick(&mut sup, 32.0);
+    assert!(has_rebuild_epoch(&acts, e + 1));
+    assert!(!has!(&acts, Action::Teardown { .. }));
+    assert!(!has_keyframe(&acts, KeyframeMethod::Rewatch));
+    let st = sup.status(32.0);
+    assert!(st.state == RelayState::Hold && st.generation == g && st.epoch == e + 1);
+    assert_eq!(st.hold_deadline, Some(47.0));
+    // the count starts over: the next deadline does not rebuild again
+    let mut t = 35.0;
+    while t <= 47.0 {
+        sup.handle(progress(g, t - 0.1), t - 0.1);
+        let acts = tick(&mut sup, t);
+        assert!(!has!(&acts, Action::RebuildPipeline { .. }), "t={t}");
+        assert!(!has!(&acts, Action::Teardown { .. }), "t={t}");
+        t += 3.0;
+    }
+    // the fresh frame of the new epoch ends the hold
+    sup.handle(progress(g, 47.9), 47.9);
+    let acts = sup.handle(fresh_frame(g, e + 1), 48.0);
+    assert!(has_open_gate_for(&acts, g, e + 1));
+}
+
+#[test]
+fn test_hold_rebuild_count_resets_with_a_new_hold() {
+    let mut sup = make_cfg(|c| c.keyframe_step_seconds = 3.0);
+    let (g, e) = relaying(&mut sup, 0.0);
+    sup.handle(worker_failed(g, e), 2.0);
+    let e = sup.status(2.0).epoch;
+    let mut t = 5.0;
+    while t <= 17.0 {
+        sup.handle(progress(g, t - 0.1), t - 0.1);
+        tick(&mut sup, t);
+        t += 3.0;
+    }
+    // one deadline passed; the hold ends and another starts
+    sup.handle(progress(g, 17.9), 17.9);
+    assert!(has_open_gate(&sup.handle(fresh_frame(g, e), 18.0)));
+    sup.handle(worker_failed(g, e), 20.0);
+    let e = sup.status(20.0).epoch;
+    let mut t = 23.0;
+    while t <= 35.0 {
+        sup.handle(progress(g, t - 0.1), t - 0.1);
+        let acts = tick(&mut sup, t);
+        assert!(!has!(&acts, Action::RebuildPipeline { .. }), "t={t}");
+        t += 3.0;
+    }
+    assert_eq!(sup.status(35.0).epoch, e);
 }
 
 #[test]

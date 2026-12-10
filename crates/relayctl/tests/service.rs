@@ -3645,7 +3645,13 @@ service_test!(test_status_stream_full_key_null_by_default, async {
 });
 
 service_test!(test_restart_waits_for_idle, async {
-    let env = env(Setup::default());
+    let env = env(Setup {
+        cfg: cfg(|c| {
+            c.runtime.prejoin_voice = false;
+            c.runtime.idle_voice_grace_seconds = 1.0;
+        }),
+        ..Setup::default()
+    });
     let task = env.reach_relaying().await;
     env.svc.request_restart();
     env.svc.request_restart();
@@ -3660,6 +3666,31 @@ service_test!(test_restart_waits_for_idle, async {
         incarnation: 1,
     })
     .await;
+    let code = tokio::time::timeout(Duration::from_secs(40), task)
+        .await
+        .expect("service stopped in time")
+        .expect("run task");
+    assert_eq!(code, 0);
+    assert_eq!(env.log_count("restart_now"), 1);
+    assert!(env.svc.restart_wanted());
+});
+
+service_test!(test_restart_waits_while_prejoined_in_voice, async {
+    let env = env(Setup {
+        cfg: cfg(|c| c.runtime.prejoin_voice = true),
+        ..Setup::default()
+    });
+    let task = env.start();
+    wait_until(|| env.adapter_started(0)).await;
+    let a = env.adapter(0);
+    a.emit(env.idle_snapshot());
+    wait_until(|| a.has("join")).await;
+    env.svc.request_restart();
+    sleep(0.5).await;
+    assert_eq!(env.state(), RelayState::Idle);
+    assert!(!task.is_finished());
+    assert_eq!(env.log_count("restart_now"), 0);
+    env.op("!relay prejoin off", 1).await; // leaves voice, so the pending restart fires
     let code = tokio::time::timeout(Duration::from_secs(40), task)
         .await
         .expect("service stopped in time")

@@ -1,12 +1,12 @@
 //! `relayctl dashboard`: public read-only status page. Reads the relay's `status.json` (polled) and
 //! `relay.log` (tailed, JSON lines from `relayctl run ... | tee -a relay.log`) and serves `/`
-//! (the embedded page) and `/api/status`. Exposes no ids, tokens or controls.
+//! (the embedded page) and `/api/status`. Exposes no Discord ids, tokens or controls.
 
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Args;
 use parking_lot::Mutex;
@@ -22,6 +22,8 @@ const STALE_S: f64 = 30.0;
 const SERIES_LEN: usize = 720;
 const INCIDENTS_KEPT: usize = 200;
 const TRANSITIONS_KEPT_S: f64 = 7.0 * 86400.0;
+/// Most of the log read per tick; a bigger backlog is skipped to its newest part.
+const LOG_CHUNK: u64 = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const PAGE: &str = include_str!("../../../deploy/dashboard/index.html");
 
@@ -141,11 +143,9 @@ fn topology(s: &Value, names: &Value) -> Map<String, Value> {
         let channel_id = id_str(&routing["channel_id"]);
         outputs.push(json!({
             "name": name("users", ingest.clone()),
-            "user_id": ingest,
             "role": "ingest",
             "state": state,
-            "channel": name("channels", channel_id.clone()),
-            "channel_id": channel_id,
+            "channel": name("channels", channel_id),
             "viewers": s["ingest_viewers"],
             "uptime_s": null,
         }));
@@ -162,11 +162,9 @@ fn topology(s: &Value, names: &Value) -> Map<String, Value> {
         }
         outputs.push(json!({
             "name": name("users", id.clone()),
-            "user_id": id,
             "role": role,
             "state": state,
-            "channel": name("channels", channel_id.clone()),
-            "channel_id": channel_id,
+            "channel": name("channels", channel_id),
             "viewers": r[5],
             "uptime_s": r[4],
         }));
@@ -177,9 +175,7 @@ fn topology(s: &Value, names: &Value) -> Map<String, Value> {
                 .map(|(ch, acc)| {
                     json!({
                         "channel": name("channels", Some(ch.clone())),
-                        "channel_id": ch,
                         "account": name("users", id_str(acc)),
-                        "account_id": id_str(acc),
                     })
                 })
                 .collect()
@@ -190,7 +186,6 @@ fn topology(s: &Value, names: &Value) -> Map<String, Value> {
         "target".into(),
         json!({
             "name": name("users", id_str(&routing["target_user_id"])),
-            "id": id_str(&routing["target_user_id"]),
         }),
     );
     out.insert(
@@ -225,6 +220,8 @@ pub struct Collector {
     log_path: PathBuf,
     history_path: PathBuf,
     st: Mutex<State>,
+    /// Serialized `/api/status` body and when it was built; rebuilt at most once per `POLL`.
+    body: Mutex<Option<(Instant, Arc<Vec<u8>>)>>,
 }
 
 impl Collector {
@@ -265,6 +262,7 @@ impl Collector {
             log_path: log_path.to_path_buf(),
             history_path,
             st: Mutex::new(st),
+            body: Mutex::new(None),
         })
     }
 
@@ -300,17 +298,28 @@ impl Collector {
         if meta.len() == st.log_pos {
             return Ok(());
         }
+        // a large backlog (history lost or log rotated): only its newest part is read
+        let start = st.log_pos.max(meta.len().saturating_sub(LOG_CHUNK));
         let mut f = std::fs::File::open(&self.log_path)?;
-        f.seek(SeekFrom::Start(st.log_pos))?;
+        f.seek(SeekFrom::Start(start))?;
         let mut data = Vec::new();
-        f.read_to_end(&mut data)?;
+        f.take(LOG_CHUNK).read_to_end(&mut data)?;
+        // skipping ahead lands mid-line: drop that partial first line
+        let head = if start > st.log_pos {
+            data.iter()
+                .position(|&b| b == b'\n')
+                .map_or(data.len(), |i| i + 1)
+        } else {
+            0
+        };
         // keep a partial last line for the next read
         let end = data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        for raw in data[..end].split(|&b| b == b'\n') {
+        let end = end.max(head);
+        for raw in data[head..end].split(|&b| b == b'\n') {
             let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
             st.line(&String::from_utf8_lossy(raw));
         }
-        st.log_pos += end as u64;
+        st.log_pos = start + end as u64;
         let cutoff = now - TRANSITIONS_KEPT_S;
         st.transitions.retain(|t| t.0 >= cutoff);
         if st.incidents.len() > INCIDENTS_KEPT {
@@ -440,6 +449,19 @@ impl Collector {
         );
         snap.insert("series".into(), json!(st.series));
         Value::Object(snap)
+    }
+
+    /// `report` serialized, reused for up to `POLL` so request cost does not scale with traffic.
+    fn report_body(&self, now: f64) -> serde_json::Result<Arc<Vec<u8>>> {
+        let mut cache = self.body.lock();
+        if let Some((at, body)) = &*cache
+            && at.elapsed() < POLL
+        {
+            return Ok(Arc::clone(body));
+        }
+        let body = Arc::new(serde_json::to_vec(&self.report(now))?);
+        *cache = Some((Instant::now(), Arc::clone(&body)));
+        Ok(body)
     }
 
     fn run(&self) {
@@ -606,7 +628,7 @@ async fn answer(mut stream: tokio::net::TcpStream, collector: &Collector) -> std
             .await
         }
         ("GET", "/api/status") => {
-            let body = serde_json::to_vec(&collector.report(unix_now()))?;
+            let body = collector.report_body(unix_now())?;
             reply_with(
                 &mut stream,
                 200,
@@ -877,6 +899,23 @@ mod tests {
         assert!(again.st.lock().open_incident.is_some());
     }
 
+    #[test]
+    fn large_backlog_reads_only_the_newest_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = collector(dir.path());
+        let log = dir.path().join("relay.log");
+        let old = format!("{}\n", r#"{"ts":1,"event":"state","new":"hold"}"#);
+        let new = format!("{}\n", r#"{"ts":2,"event":"state","new":"relaying"}"#);
+        let mut data = old.repeat(LOG_CHUNK as usize / old.len() + 10);
+        data.push_str(&new);
+        std::fs::write(&log, &data).unwrap();
+        c.tail_log(10.0).unwrap();
+        let st = c.st.lock();
+        assert_eq!(st.log_pos, data.len() as u64);
+        assert_eq!(st.transitions.last(), Some(&(2.0, "relaying".to_string())));
+        assert!((st.transitions.len() as u64) * (old.len() as u64) <= LOG_CHUNK + old.len() as u64);
+    }
+
     fn topo_status(with_names: bool) -> Value {
         let mut s = json!({
             "state": "relaying",
@@ -902,40 +941,37 @@ mod tests {
     fn topology_with_names() {
         let s = topo_status(true);
         let t = topology(&s, &s["names"]);
-        assert_eq!(t["target"], json!({"name": "Tai", "id": "11"}));
+        assert_eq!(t["target"], json!({"name": "Tai"}));
         assert_eq!(t["channel"], json!({"name": "Main"}));
         assert_eq!(t["free_mirrors"], 2);
         assert_eq!(
             t["mirror_list"],
-            json!([{"channel": "Side", "channel_id": "501", "account": "Mir<b>",
-                    "account_id": "22"}])
+            json!([{"channel": "Side", "account": "Mir<b>"}])
         );
         let o = t["outputs"].as_array().unwrap();
         assert_eq!(o.len(), 6);
         assert_eq!(
             o[0],
-            json!({"name": "Ing", "user_id": "20", "role": "ingest", "state": "watching",
-                   "channel": "Main", "channel_id": "500", "viewers": null, "uptime_s": null})
+            json!({"name": "Ing", "role": "ingest", "state": "watching",
+                   "channel": "Main", "viewers": null, "uptime_s": null})
         );
         let o = &o[1..];
         assert_eq!(
             o[0],
-            json!({"name": "Relay1", "user_id": "21", "role": "relay", "state": "live",
-                   "channel": "Main", "channel_id": "500", "viewers": 4, "uptime_s": 90.5})
+            json!({"name": "Relay1", "role": "relay", "state": "live",
+                   "channel": "Main", "viewers": 4, "uptime_s": 90.5})
         );
         assert_eq!(o[2]["name"], Value::Null);
-        assert_eq!(o[2]["user_id"], "23");
-        assert_eq!(o[2]["channel_id"], Value::Null);
+        assert!(o[2].get("user_id").is_none() && o[2].get("channel_id").is_none());
     }
 
     #[test]
     fn topology_without_names_falls_back_to_null() {
         let s = topo_status(false);
         let t = topology(&s, &s["names"]);
-        assert_eq!(t["target"], json!({"name": null, "id": "11"}));
+        assert_eq!(t["target"], json!({"name": null}));
         assert_eq!(t["channel"], json!({"name": null}));
         assert_eq!(t["outputs"][2]["channel"], Value::Null);
-        assert_eq!(t["outputs"][2]["channel_id"], "501");
         assert_eq!(t["mirror_list"][0]["account"], Value::Null);
         assert_eq!(t["free_mirrors"], 2);
     }

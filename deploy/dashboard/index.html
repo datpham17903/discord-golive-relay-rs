@@ -236,19 +236,18 @@ function render(s) {
 
 function drawTopology(s) {
   const nm = o => o && o.name != null ? esc(o.name) : "—";
-  const user = (name, id) => (name != null ? esc(name) : "—") +
-    (id != null ? ` <small class="muted">${esc(id)}</small>` : "");
-  $("who").innerHTML = s.online ? `Target: <b>${user(s.target && s.target.name, s.target && s.target.id)}</b> · Kênh chính: <b>${nm(s.channel)}</b>` : "—";
+  const user = name => name != null ? esc(name) : "—";
+  $("who").innerHTML = s.online ? `Target: <b>${user(s.target && s.target.name)}</b> · Kênh chính: <b>${nm(s.channel)}</b>` : "—";
   const OUT = { live: "Đang phát", off: "Nghỉ", watching: "Đang xem target", connecting: "Đang kết nối" };
   const outs = s.online ? s.outputs || [] : [];
-  $("outputs").innerHTML = outs.length ? outs.map(o => `<tr><td>${user(o.name, o.user_id)}</td>` +
+  $("outputs").innerHTML = outs.length ? outs.map(o => `<tr><td>${user(o.name)}</td>` +
     `<td>${o.role === "mirror" || o.role === "ingest" ? o.role : "relay"}</td><td>${esc(OUT[o.state] || o.state || "—")}</td>` +
-    `<td>${o.channel != null ? esc(o.channel) : o.channel_id != null ? esc(o.channel_id) : "—"}</td>` +
+    `<td>${o.channel != null ? esc(o.channel) : "—"}</td>` +
     `<td>${o.viewers == null ? "—" : num(o.viewers)}</td></tr>`).join("")
     : `<tr><td colspan="5" class="muted">Chưa có dữ liệu</td></tr>`;
   const ml = s.online ? s.mirror_list || [] : [];
   $("mirror-list").innerHTML = "Mirror đang chạy: " + (ml.length ? ml.map(m =>
-    `${m.channel != null ? esc(m.channel) : "—"} <small class="muted">${esc(m.channel_id)}</small> (${user(m.account, m.account_id)})`).join(", ") : "chưa có");
+    `${m.channel != null ? esc(m.channel) : "—"} (${user(m.account)})`).join(", ") : "chưa có");
   $("mirror-free").textContent = "Mirror trống: " + (s.online && s.free_mirrors != null ? s.free_mirrors : "—") + " tài khoản";
 }
 
@@ -286,7 +285,7 @@ function drawIncidents(list, now) {
   $("inc-next").disabled = incPage === pages - 1;
   if (!list.length) { $("incidents").innerHTML = `<tr><td colspan="4" class="muted">Chưa ghi nhận sự cố nào</td></tr>`; return; }
   $("incidents").innerHTML = list.slice(incPage * INC_PER_PAGE, (incPage + 1) * INC_PER_PAGE).map(i => {
-    const kind = KINDS[i.kind] || i.kind;
+    const kind = KINDS[i.kind] || esc(i.kind);
     const why = REASONS[i.reason] ? ` (${REASONS[i.reason]})` : "";
     const dur = i.kind === "restart" ? "—" : fmtDur((i.ongoing ? now : i.end) - i.start);
     const res = i.ongoing ? `<span class="tag warn">đang diễn ra</span>`

@@ -7,14 +7,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use wreq_util::{Emulation, Platform, Profile};
 
 use crate::error::{Error, Result};
 
 /// `INTERNAL_API_VERSION` in `discord/http.py`.
 pub const API_VERSION: u32 = 9;
 pub const FALLBACK_BUILD_NUMBER: u64 = 9999;
-pub const FALLBACK_BROWSER_VERSION: u32 = 136;
+pub const FALLBACK_BROWSER_VERSION: u32 = 149;
 /// `asyncio.wait_for(fetch_api_properties, timeout=3)` in `HeadersContext.default`.
 pub const API_PROPERTIES_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -112,8 +111,8 @@ impl HeadersContext {
             .await
             .unwrap_or(FALLBACK_BUILD_NUMBER);
         let major = match Self::fetch_chrome_version(http, urls).await {
-            Ok(v) => major_version(Some(&Value::String(v))).unwrap_or_else(latest_emulated_major),
-            Err(_) => latest_emulated_major(),
+            Ok(v) => major_version(Some(&Value::String(v))).unwrap_or(FALLBACK_BROWSER_VERSION),
+            Err(_) => FALLBACK_BROWSER_VERSION,
         };
         let mut props = Map::new();
         for (k, v) in [
@@ -212,14 +211,6 @@ impl HeadersContext {
         props
     }
 
-    /// Highest wreq-util Chrome profile whose major is not above the claimed browser version.
-    pub fn emulation(&self) -> Emulation {
-        Emulation::builder()
-            .profile(emulation_for_major(self.browser_major_version))
-            .platform(Platform::Windows)
-            .build()
-    }
-
     /// `HeadersContext.client_hints` for Chrome on desktop.
     pub fn client_hints(&self) -> Vec<(&'static str, String)> {
         let version = self.browser_major_version;
@@ -309,76 +300,9 @@ fn random_order3(seed: u32) -> [usize; 3] {
     ORDERS[seed as usize % ORDERS.len()]
 }
 
-const CHROME_PROFILES: &[(u32, Profile)] = &[
-    (100, Profile::Chrome100),
-    (101, Profile::Chrome101),
-    (104, Profile::Chrome104),
-    (105, Profile::Chrome105),
-    (106, Profile::Chrome106),
-    (107, Profile::Chrome107),
-    (108, Profile::Chrome108),
-    (109, Profile::Chrome109),
-    (110, Profile::Chrome110),
-    (114, Profile::Chrome114),
-    (116, Profile::Chrome116),
-    (117, Profile::Chrome117),
-    (118, Profile::Chrome118),
-    (119, Profile::Chrome119),
-    (120, Profile::Chrome120),
-    (123, Profile::Chrome123),
-    (124, Profile::Chrome124),
-    (126, Profile::Chrome126),
-    (127, Profile::Chrome127),
-    (128, Profile::Chrome128),
-    (129, Profile::Chrome129),
-    (130, Profile::Chrome130),
-    (131, Profile::Chrome131),
-    (132, Profile::Chrome132),
-    (133, Profile::Chrome133),
-    (134, Profile::Chrome134),
-    (135, Profile::Chrome135),
-    (136, Profile::Chrome136),
-    (137, Profile::Chrome137),
-    (138, Profile::Chrome138),
-    (139, Profile::Chrome139),
-    (140, Profile::Chrome140),
-    (141, Profile::Chrome141),
-    (142, Profile::Chrome142),
-    (143, Profile::Chrome143),
-    (144, Profile::Chrome144),
-    (145, Profile::Chrome145),
-    (146, Profile::Chrome146),
-    (147, Profile::Chrome147),
-    (148, Profile::Chrome148),
-    (149, Profile::Chrome149),
-];
-
-pub fn emulation_for_major(major: u32) -> Profile {
-    CHROME_PROFILES
-        .iter()
-        .rev()
-        .find(|(m, _)| *m <= major)
-        .map_or(CHROME_PROFILES[0].1, |(_, e)| *e)
-}
-
-fn latest_emulated_major() -> u32 {
-    CHROME_PROFILES
-        .last()
-        .map_or(FALLBACK_BROWSER_VERSION, |(m, _)| *m)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn emulation_picks_highest_not_above() {
-        assert_eq!(emulation_for_major(158), Profile::Chrome149);
-        assert_eq!(emulation_for_major(149), Profile::Chrome149);
-        assert_eq!(emulation_for_major(125), Profile::Chrome124);
-        assert_eq!(emulation_for_major(111), Profile::Chrome110);
-        assert_eq!(emulation_for_major(50), Profile::Chrome100);
-    }
 
     #[test]
     fn build_number_regex_semantics() {

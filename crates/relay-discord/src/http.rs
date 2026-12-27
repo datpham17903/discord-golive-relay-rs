@@ -75,8 +75,8 @@ impl fmt::Debug for RestClient {
 
 impl RestClient {
     /// Fetches the header context (info API, else scrape, else constants) and builds the
-    /// browser-emulating client. A plain client does the bootstrap requests, like the Python
-    /// library's `aiohttp` session.
+    /// client. A plain client does the bootstrap requests, like the Python library's `aiohttp`
+    /// session.
     pub async fn new(urls: Urls, token: Token) -> Result<Self> {
         let bootstrap = wreq::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
@@ -89,8 +89,10 @@ impl RestClient {
     pub fn with_context(urls: Urls, token: Token, ctx: Arc<HeadersContext>) -> Result<Self> {
         // Only a connect timeout on the client: it is shared with the long-lived gateway websocket.
         // REST requests get their own total timeout in `request`.
+        // wreq's own TLS handshake, no wreq-util Chrome profile: since 2026-12-23 Discord answers
+        // every REST call made with those profiles over HTTP/2 with 403 "internal network error"
+        // (code 40333). The headers in `request` still claim Chrome.
         let http = wreq::Client::builder()
-            .emulation(ctx.emulation())
             .connect_timeout(CONNECT_TIMEOUT)
             .build()?;
         Ok(Self {
@@ -110,7 +112,7 @@ impl RestClient {
         self
     }
 
-    /// The emulating client, shared with the gateway so both present the same TLS/HTTP fingerprint.
+    /// The REST client, shared with the gateway so both present the same TLS/HTTP fingerprint.
     pub fn http_client(&self) -> &wreq::Client {
         &self.http
     }

@@ -159,10 +159,7 @@ fn config(addr: SocketAddr, compress: bool) -> GatewayConfig {
     let ctx = context();
     GatewayConfig {
         token: Token::new(FAKE_TOKEN),
-        http: wreq::Client::builder()
-            .emulation(ctx.emulation())
-            .build()
-            .unwrap(),
+        http: wreq::Client::builder().build().unwrap(),
         headers: ctx,
         url: format!("ws://{addr}/"),
         origin: "https://discord.com".into(),
